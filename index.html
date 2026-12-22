@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>モーションキャプチャ（2Dキャラ）</title>
+<style>
+  :root { --sky: #7dd3fc; --sun: #fde047; --green: #86efac; --pink: #f9a8d4; --purple: #c4b5fd; --ink: #1e293b; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    color: var(--ink); background: linear-gradient(180deg, var(--sky), var(--purple));
+    display: flex; flex-direction: column; align-items: center; padding: 16px;
+  }
+  h1 { font-size: 1.2rem; margin: 8px 0 12px; }
+  .stage {
+    position: relative; width: 100%; max-width: 480px; aspect-ratio: 3 / 4;
+    background: #0f172a; border-radius: 16px; overflow: hidden;
+  }
+  #character { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .pip {
+    position: absolute; right: 8px; bottom: 8px; width: 32%; aspect-ratio: 4 / 3;
+    border-radius: 10px; overflow: hidden; border: 2px solid #fff; background: #000;
+  }
+  .pip video, .pip canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .pip video { transform: scaleX(-1); object-fit: fill; }
+  .placeholder {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(15, 23, 42, 0.85); color: #cbd5e1; font-size: 0.95rem; text-align: center; padding: 16px;
+  }
+  .controls { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  button {
+    font: inherit; padding: 10px 18px; border: none; border-radius: 999px;
+    background: var(--sun); color: var(--ink); font-weight: 700; cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .status { margin-top: 10px; font-size: 0.9rem; min-height: 1.2em; text-align: center; }
+  a { color: #fff; margin-top: 16px; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+  <h1>🕺 モーションキャプチャ（2Dキャラ）</h1>
+
+  <div class="stage">
+    <canvas id="character"></canvas>
+    <div class="pip">
+      <video id="cam" playsinline muted autoplay></video>
+      <canvas id="pip" width="160" height="120"></canvas>
+    </div>
+    <div id="placeholder" class="placeholder">「カメラを開始」を押すと<br>キャラが動き出します</div>
+  </div>
+
+  <div class="controls">
+    <button id="startBtn" type="button">カメラを開始</button>
+    <button id="stopBtn" type="button" disabled>停止</button>
+  </div>
+  <div id="status" class="status" role="status" aria-live="polite"></div>
+
+  <a href="https://manabukomine.github.io/morning-quest/">← 朝クエストに戻る</a>
+
+<script type="module">
+  // 姿勢推定は MediaPipe Pose Landmarker（ブラウザ内で実行。映像は外部に送りません）
+  import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+  var WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+  var MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+
+  // キャラの色（朝クエストのパレットに合わせる）
+  var COL = {
+    shirtNear: '#f9a8d4', shirtFar: '#e58cb8',
+    pantsNear: '#7dd3fc', pantsFar: '#56b4df',
+    skin: '#fcd9b6', shoe: '#1e293b', eye: '#1e293b', cheek: 'rgba(251,113,133,0.55)'
+  };
+
+  // MediaPipe の関節番号
+  var JOINT_IDS = { nose: 0, lSh: 11, rSh: 12, lEl: 13, rEl: 14, lWr: 15, rWr: 16, lHip: 23, rHip: 24, lKn: 25, rKn: 26, lAn: 27, rAn: 28 };
+  var BONES = [
+    ['lSh', 'lEl'], ['lEl', 'lWr'], ['rSh', 'rEl'], ['rEl', 'rWr'],
+    ['lHip', 'lKn'], ['lKn', 'lAn'], ['rHip', 'rKn'], ['rKn', 'rAn'],
+    ['lSh', 'rSh'], ['lHip', 'rHip'], ['lSh', 'lHip'], ['rSh', 'rHip']
+  ];
+
+  var video = document.getElementById('cam');
+  var pipCanvas = document.getElementById('pip');
+  var pipCtx = pipCanvas.getContext('2d');
+  var charCanvas = document.getElementById('character');
+  var charCtx = charCanvas.getContext('2d');
+  var placeholder = document.getElementById('placeholder');
+  var statusEl = document.getElementById('status');
+  var startBtn = document.getElementById('startBtn');
+  var stopBtn = document.getElementById('stopBtn');
+
+  var stream = null;
+  var landmarker = null;
+  var running = false;
+  var lastVideoTime = -1;
+  var joints = {}; // 平滑化した関節位置（左右反転済み・0〜1の正規化座標）
+
+  function setStatus(msg) { statusEl.textContent = msg; }
+
+  function resizeCanvas() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    charCanvas.width = Math.round(charCanvas.clientWidth * dpr);
+    charCanvas.height = Math.round(charCanvas.clientHeight * dpr);
+  }
+
+  async function createLandmarker() {
+    var vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    try {
+      return await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
+        runningMode: 'VIDEO', numPoses: 1
+      });
+    } catch (e) {
+      // GPU が使えない端末は CPU で再試行
+      return await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' },
+        runningMode: 'VIDEO', numPoses: 1
+      });
+    }
+  }
+
+  // 検出結果を関節の平滑化値に反映（鏡写しにするため x を反転）
+  function updateJoints(lm) {
+    if (!lm) return;
+    for (var k in JOINT_IDS) {
+      var p = lm[JOINT_IDS[k]];
+      if (!p || (p.visibility !== undefined && p.visibility < 0.5)) continue;
+      var tx = 1 - p.x, ty = p.y;
+      var cur = joints[k];
+      if (!cur) {
+        joints[k] = { x: tx, y: ty };
+      } else {
+        cur.x += (tx - cur.x) * 0.5;
+        cur.y += (ty - cur.y) * 0.5;
+      }
+    }
+  }
+
+  function limb(a, b, width, color) {
+    if (!a || !b) return;
+    charCtx.strokeStyle = color;
+    charCtx.lineWidth = width;
+    charCtx.lineCap = 'round';
+    charCtx.beginPath();
+    charCtx.moveTo(a.x, a.y);
+    charCtx.lineTo(b.x, b.y);
+    charCtx.stroke();
+  }
+
+  function dot(p, r, color) {
+    if (!p) return;
+    charCtx.fillStyle = color;
+    charCtx.beginPath();
+    charCtx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    charCtx.fill();
+  }
+
+  // 2Dキャラを描画（腰を中心に、体の各点を関節位置へ配置）
+  function drawCharacter() {
+    var W = charCanvas.width, H = charCanvas.height;
+    charCtx.clearRect(0, 0, W, H);
+
+    var hipL = joints.lHip, hipR = joints.rHip;
+    if (!hipL || !hipR) {
+      if (running) {
+        charCtx.fillStyle = '#cbd5e1';
+        charCtx.font = Math.round(H * 0.045) + 'px sans-serif';
+        charCtx.textAlign = 'center';
+        charCtx.fillText('カメラに全身を映してください', W / 2, H / 2);
+      }
+      return;
+    }
+    var hip = { x: (hipL.x + hipR.x) / 2, y: (hipL.y + hipR.y) / 2 };
+    var S = H * 1.1; // 体のスケール（画面高さ基準）
+
+    // 関節をキャンバス座標へ変換
+    var c = {};
+    for (var k in joints) {
+      c[k] = { x: W / 2 + (joints[k].x - hip.x) * S, y: H * 0.55 + (joints[k].y - hip.y) * S };
+    }
+
+    var armW = S * 0.05, legW = S * 0.068;
+    var headR = S * 0.085;
+    var shMid = c.lSh && c.rSh ? { x: (c.lSh.x + c.rSh.x) / 2, y: (c.lSh.y + c.rSh.y) / 2 } : null;
+
+    // 奥側の手足（少し暗い色）
+    limb(c.rSh, c.rEl, armW * 0.9, COL.shirtFar);
+    limb(c.rEl, c.rWr, armW * 0.8, COL.shirtFar);
+    limb(c.rHip, c.rKn, legW, COL.pantsFar);
+    limb(c.rKn, c.rAn, legW * 0.85, COL.pantsFar);
+    dot(c.rWr, armW * 0.7, COL.skin);
+    dot(c.rAn, legW * 0.6, COL.shoe);
+
+    // 胴体
+    if (c.lSh && c.rSh && c.lHip && c.rHip) {
+      charCtx.beginPath();
+      charCtx.moveTo(c.lSh.x, c.lSh.y);
+      charCtx.lineTo(c.rSh.x, c.rSh.y);
+      charCtx.lineTo(c.rHip.x, c.rHip.y);
+      charCtx.lineTo(c.lHip.x, c.lHip.y);
+      charCtx.closePath();
+      charCtx.fillStyle = COL.shirtNear;
+      charCtx.strokeStyle = COL.shirtNear;
+      charCtx.lineWidth = armW * 1.4;
+      charCtx.lineJoin = 'round';
+      charCtx.fill();
+      charCtx.stroke();
+    }
+
+    // 首と頭
+    if (c.nose && shMid) {
+      limb(shMid, { x: c.nose.x, y: c.nose.y + headR * 0.9 }, armW * 0.9, COL.skin);
+      charCtx.fillStyle = COL.skin;
+      charCtx.beginPath();
+      charCtx.arc(c.nose.x, c.nose.y, headR, 0, Math.PI * 2);
+      charCtx.fill();
+      // 目
+      dot({ x: c.nose.x - headR * 0.35, y: c.nose.y - headR * 0.1 }, headR * 0.09, COL.eye);
+      dot({ x: c.nose.x + headR * 0.35, y: c.nose.y - headR * 0.1 }, headR * 0.09, COL.eye);
+      // ほっぺ
+      dot({ x: c.nose.x - headR * 0.6, y: c.nose.y + headR * 0.25 }, headR * 0.16, COL.cheek);
+      dot({ x: c.nose.x + headR * 0.6, y: c.nose.y + headR * 0.25 }, headR * 0.16, COL.cheek);
+      // 口（にっこり）
+      charCtx.strokeStyle = COL.eye;
+      charCtx.lineWidth = headR * 0.08;
+      charCtx.lineCap = 'round';
+      charCtx.beginPath();
+      charCtx.arc(c.nose.x, c.nose.y + headR * 0.2, headR * 0.35, 0.15 * Math.PI, 0.85 * Math.PI);
+      charCtx.stroke();
+    }
+
+    // 手前側の腕と脚
+    limb(c.lSh, c.lEl, armW, COL.shirtNear);
+    limb(c.lEl, c.lWr, armW * 0.9, COL.shirtNear);
+    limb(c.lHip, c.lKn, legW * 1.1, COL.pantsNear);
+    limb(c.lKn, c.lAn, legW * 0.95, COL.pantsNear);
+    dot(c.lWr, armW * 0.7, COL.skin);
+    dot(c.lAn, legW * 0.6, COL.shoe);
+  }
+
+  // 作業用の小さな骨格表示（カメラ映像の上に点と線を描く）
+  function drawPip(lm) {
+    var W = pipCanvas.width, H = pipCanvas.height;
+    pipCtx.clearRect(0, 0, W, H);
+    if (!lm) return;
+    function pt(name) {
+      var p = lm[JOINT_IDS[name]];
+      if (!p || (p.visibility !== undefined && p.visibility < 0.5)) return null;
+      return { x: (1 - p.x) * W, y: p.y * H };
+    }
+    pipCtx.strokeStyle = COL.shirtNear;
+    pipCtx.lineWidth = 2;
+    BONES.forEach(function (b) {
+      var a = pt(b[0]), c = pt(b[1]);
+      if (!a || !c) return;
+      pipCtx.beginPath();
+      pipCtx.moveTo(a.x, a.y);
+      pipCtx.lineTo(c.x, c.y);
+      pipCtx.stroke();
+    });
+    pipCtx.fillStyle = '#86efac';
+    for (var k in JOINT_IDS) {
+      var p = pt(k);
+      if (!p) continue;
+      pipCtx.beginPath();
+      pipCtx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+      pipCtx.fill();
+    }
+  }
+
+  function loop() {
+    if (!running) return;
+    if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      var res = landmarker.detectForVideo(video, performance.now());
+      var lm = res.landmarks && res.landmarks[0];
+      updateJoints(lm);
+      drawPip(lm || null);
+    }
+    drawCharacter();
+    requestAnimationFrame(loop);
+  }
+
+  async function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('このブラウザではカメラを使えません（HTTPS でアクセスしてください）');
+      return;
+    }
+    startBtn.disabled = true;
+    try {
+      setStatus('カメラを準備しています…');
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+
+      if (!landmarker) {
+        setStatus('姿勢推定モデルを読み込んでいます…（初回のみ）');
+        landmarker = await createLandmarker();
+      }
+
+      joints = {};
+      lastVideoTime = -1;
+      running = true;
+      placeholder.style.display = 'none';
+      resizeCanvas();
+      stopBtn.disabled = false;
+      setStatus('動作中：カメラに全身を映してください');
+      requestAnimationFrame(loop);
+    } catch (err) {
+      stopCamera();
+      setStatus('開始できませんでした：' + (err && err.message ? err.message : err));
+    }
+  }
+
+  function stopCamera() {
+    running = false;
+    if (stream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      stream = null;
+    }
+    video.srcObject = null;
+    charCtx.clearRect(0, 0, charCanvas.width, charCanvas.height);
+    drawPip(null);
+    placeholder.style.display = '';
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    setStatus('停止しました');
+  }
+
+  startBtn.addEventListener('click', startCamera);
+  stopBtn.addEventListener('click', stopCamera);
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+</script>
+</body>
+</html>
